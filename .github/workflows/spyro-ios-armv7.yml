@@ -27,6 +27,16 @@ on:
         required: false
         default: ""
         type: string
+      base_repo:
+        description: "Crash 32bit base repo (owner/name) that has CrashBandicoot.Native + RecompOne.*. Empty = repo variable BASE_REPO"
+        required: false
+        default: ""
+        type: string
+      base_ref:
+        description: "Branch/tag of the base repo. Empty = default branch"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -42,7 +52,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      # The patch below edits CrashBandicoot.Native / RecompOne.* / CrashBandicoot.Launcher,
+      # which do NOT exist in this (ios-spyro) repo. Check out the base repo that has them.
+      - name: Check out base repo (Crash 32bit)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.base_repo || vars.BASE_REPO }}
+          ref: ${{ inputs.base_ref || '' }}
+          token: ${{ secrets.BASE_REPO_TOKEN || github.token }}
+
+      - name: Sanity check base repo layout
+        run: |
+          set -euo pipefail
+          for p in CrashBandicoot.Native/Makefile CrashBandicoot.Native/src/dispatch.c \
+                   RecompOne.Recompiler/CodeGen/OverlayWriter.cs CrashBandicoot.Launcher/Recomp/RecompRunner.cs \
+                   tools/CrashBandicoot.PreRecompiler; do
+            [ -e "$p" ] || { echo "::error::Base repo is missing $p - wrong base_repo/BASE_REPO?"; ls; exit 1; }
+          done
 
       - name: Install host tools
         run: |
