@@ -1,0 +1,695 @@
+name: Build Spyro the Dragon (iOS armv7)
+
+# GitHub -> Actions -> "Build Spyro the Dragon (iOS armv7)" -> Run workflow.
+#
+# This file MUST live at <repo root>/.github/workflows/ on the DEFAULT branch,
+# otherwise the "Run workflow" button does not appear.
+#
+# Everything is in this one file. Drop it into the root of your Crash 32bit repo as
+# .github/workflows/spyro-ios-armv7.yml (delete/ignore native-ios.yml). Spyro data comes from
+# open-spyro at build time; the source changes are the embedded patch below.
+#
+# Disc IDs (Spyro the Dragon NTSC-U, SCUS_942.28; the disc is used ONLY to recompile
+# the game executable and its WAD.WAD level overlays, the .ipa/.deb contains no game data):
+# fill the two fields, or save repo secrets DRIVE_CUE_ID / DRIVE_BIN_ID once
+# and leave the fields empty.
+
+on:
+  workflow_dispatch:
+    inputs:
+      cue_file_id:
+        description: "Drive file ID of your .cue (iOS targets). Empty = secret DRIVE_CUE_ID"
+        required: false
+        default: ""
+        type: string
+      bin_file_id:
+        description: "Drive file ID of your .bin (iOS targets). Empty = secret DRIVE_BIN_ID"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---- iOS 32-bit (armv7)
+  build-ios-armv7:
+    name: iOS armv7 32-bit (Theos, iOS 7.0-9.3.5)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential perl curl ca-certificates zip unzip xz-utils bzip2 git fakeroot make python3 python3-pip python3-venv
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Fetch disc image (yours, from Google Drive)
+        env:
+          CUE_FILE_ID: ${{ inputs.cue_file_id || secrets.DRIVE_CUE_ID }}
+          BIN_FILE_ID: ${{ inputs.bin_file_id || secrets.DRIVE_BIN_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CUE_FILE_ID:-}" ] || [ -z "${BIN_FILE_ID:-}" ]; then
+            echo "::error::Disc IDs missing. Fill cue_file_id + bin_file_id, or set secrets DRIVE_CUE_ID / DRIVE_BIN_ID."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/disc"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q gdown
+          GDOWN="$RUNNER_TEMP/venv/bin/gdown"
+          "$GDOWN" "$CUE_FILE_ID" -O "$RUNNER_TEMP/disc/game.cue"
+          "$GDOWN" "$BIN_FILE_ID" -O "$RUNNER_TEMP/disc/game.bin"
+          sed -i -E 's/^FILE "[^"]+"/FILE "game.bin"/' "$RUNNER_TEMP/disc/game.cue"
+          grep -q TRACK "$RUNNER_TEMP/disc/game.cue" || { echo "::error::game.cue has no TRACK line (Drive sharing must be 'Anyone with the link')"; cat "$RUNNER_TEMP/disc/game.cue"; exit 1; }
+          ls -la "$RUNNER_TEMP/disc"
+
+      - name: Spyro port (data from open-spyro + source patch, all inline)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/SomeoneIsWorking/open-spyro.git open-spyro
+          cat > "$RUNNER_TEMP/gen_config.py" <<'GEN_EOF'
+          import json,re,os
+          OS='open-spyro/config'
+          ovs=json.load(open(OS+'/overlays.json'))['overlays']
+          sym=open(OS+'/symbol_addrs.txt').read()
+          def addr(n):
+              m=re.search(r'^'+re.escape(n)+r' = 0x([0-9a-fA-F]+);',sym,re.M)
+              if not m: raise SystemExit('symbol not found: '+n)
+              return m.group(1).upper()
+          sdk={'VSync':'VSync','DrawSync':'DrawSync','DrawOTag':'DrawOTag','PutDrawEnv':'PutDrawEnv','PutDispEnv':'PutDispEnv',
+           'CdInit':'CdInit','CdReset':'CdReset','CdControl':'CdControl','CdControlForce':'CdControlF','CdControlBlocking':'CdControlB',
+           'CdSync':'CdSync','CdRead':'CdRead','CdGetSector':'CdGetSector','CdDataSync':'CdDataSync','CdSyncCallback':'CdSyncCallback',
+           'CdReadyCallback':'CdReadyCallback','CdReadCallback':'CdReadCallback','CdStatus':'CdStatus','CdMix':'CdMix',
+           'InitPAD':'InitPAD','StartPAD':'StartPAD','StopPAD':'StopPAD'}
+          out='CrashBandicoot.Launcher/Recomp/Spyro'; os.makedirs(out,exist_ok=True)
+          cfg={'game':{'id':'SCUS-94228','name':'SpyroDragon','output':'./SpyroDragon.Recompiled'},'cue':'Spyro.cue',
+           'linearSweep':True,'debug':False,'functions':[{'address':addr(k),'name':v} for k,v in sdk.items()],'patches':[],'overlays':[]}
+          for o in ovs:
+              n=re.sub(r'\W','_',o['name']); fl=[]
+              sf='%s/overlays/%s.symbols.txt'%(OS,o['name'])
+              if os.path.exists(sf):
+                  for l in open(sf):
+                      m=re.match(r'(\w+) = 0x([0-9A-Fa-f]+); // type:func size:0x([0-9A-Fa-f]+)',l)
+                      if m and int(m.group(3),16)>0: fl.append({'address':m.group(2).upper(),'name':m.group(1),'size':int(m.group(3),16)})
+              e={'name':n,'file':'WAD.WAD','offset':o['vrom'],'size':o['size'],'base':'%08X'%o['vram'],'linearSweep':True}
+              if fl:
+                  json.dump({'functions':fl},open('%s/%s.funcmap.json'%(out,n),'w'),indent=1); e['funcMap']='./Spyro/%s.funcmap.json'%n
+              cfg['overlays'].append(e)
+          json.dump(cfg,open('CrashBandicoot.Launcher/Recomp/Spyro.json','w'),indent=2)
+          print(len(cfg['overlays']),'overlays')
+          GEN_EOF
+          python3 "$RUNNER_TEMP/gen_config.py"
+          cat > "$RUNNER_TEMP/spyro.patch" <<'PATCH_EOF'
+          diff --git a/CrashBandicoot.Native/Makefile b/CrashBandicoot.Native/Makefile
+          --- CrashBandicoot.Native/Makefile
+          +++ CrashBandicoot.Native/Makefile
+          @@ -1,4 +1,4 @@
+          -# CrashBandicoot (native armv7 port) - Theos project.
+          +# Spyro (native armv7 port) - Theos project.
+           # Target: iPad mini 1 (A5, armv7, iOS 9.3.5). Built on Linux with the Theos
+           # iOS cross toolchain; see ../.github/workflows/native-ios.yml.
+           export THEOS_DEVICE_IP =
+          @@ -6,15 +6,15 @@
+           # Headers/libs from the iPhoneOS 9.3 SDK, Mach-O min version 7.0 so any
+           # 32-bit device from iOS 7 up to 9.3.5 will load it.
+           TARGET = iphone:clang:9.3:7.0
+          -INSTALL_TARGET_PROCESSES = CrashBandicootARMv7
+          +INSTALL_TARGET_PROCESSES = SpyroARMv7
+           
+           include $(THEOS)/makefiles/common.mk
+           
+          -APPLICATION_NAME = CrashBandicootARMv7
+          +APPLICATION_NAME = SpyroARMv7
+           
+           # gen/*.c is produced by tools/cs2c.py from the recompiler's C# output
+           # (never committed: it is derived from the user's own disc image).
+          -CrashBandicootARMv7_FILES = $(wildcard src/*.c) $(wildcard gen/*.c) host/ios_host.m host/ios_availability_stub.m
+          +SpyroARMv7_FILES = $(wildcard src/*.c) $(wildcard gen/*.c) host/ios_host.m host/ios_availability_stub.m
+           
+           # The overlay/pad code in ios_host.m is written for ARC.
+           ios_host.m_CFLAGS += -fobjc-arc
+          @@ -31,7 +31,7 @@
+           # PSX_GLES2 selects the only GPU backend on iOS (src/gpu_gles2.inc). There is no software
+           # rasterizer here: src/gpu.c fails with #error if PSX_GLES2 is missing, and the software
+           # backend (tests/gpu_soft.inc) is not on this include path.
+          -CrashBandicootARMv7_CFLAGS = -Isrc -Igen -Ihost -std=gnu11 -DNDEBUG -DPSX_GLES2
+          +SpyroARMv7_CFLAGS = -Isrc -Igen -Ihost -std=gnu11 -DNDEBUG -DPSX_GLES2
+           
+           # Hot GPU-command / GTE / SPU / MDEC code: full -O3. The huge generated
+           # gen/*.c stays at the default level (bigger code hurts the A5's 32 KB I-cache).
+          @@ -40,16 +40,16 @@
+           spu.c_CFLAGS += -O3
+           mdec.c_CFLAGS += -O3
+           
+          -CrashBandicootARMv7_LDFLAGS = \
+          +SpyroARMv7_LDFLAGS = \
+           	-framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
+           	-framework OpenGLES -framework AudioToolbox -framework AVFoundation \
+           	-weak_framework GameController -Wl,-dead_strip
+           
+          -CrashBandicootARMv7_CODESIGN_FLAGS = -SResources/entitlements.plist
+          -CrashBandicootARMv7_PLIST = Resources/Info.plist
+          -CrashBandicootARMv7_RESOURCE_FILES = Resources/LaunchImage.png Resources/LaunchImage@2x.png
+          +SpyroARMv7_CODESIGN_FLAGS = -SResources/entitlements.plist
+          +SpyroARMv7_PLIST = Resources/Info.plist
+          +SpyroARMv7_RESOURCE_FILES = Resources/LaunchImage.png Resources/LaunchImage@2x.png
+           
+           include $(THEOS_MAKE_PATH)/application.mk
+           
+           after-install::
+          -	install.exec "killall -9 CrashBandicootARMv7 || true"
+          +	install.exec "killall -9 SpyroARMv7 || true"
+          diff --git a/CrashBandicoot.Native/Resources/Info.plist b/CrashBandicoot.Native/Resources/Info.plist
+          --- CrashBandicoot.Native/Resources/Info.plist
+          +++ CrashBandicoot.Native/Resources/Info.plist
+          @@ -3,11 +3,11 @@
+           <plist version="1.0">
+           <dict>
+           	<key>CFBundleDevelopmentRegion</key><string>en</string>
+          -	<key>CFBundleExecutable</key><string>CrashBandicootARMv7</string>
+          -	<key>CFBundleIdentifier</key><string>com.example.crashbandicoot.armv7</string>
+          +	<key>CFBundleExecutable</key><string>SpyroARMv7</string>
+          +	<key>CFBundleIdentifier</key><string>com.example.spyro.armv7</string>
+           	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+          -	<key>CFBundleName</key><string>Crash</string>
+          -	<key>CFBundleDisplayName</key><string>Crash</string>
+          +	<key>CFBundleName</key><string>Spyro</string>
+          +	<key>CFBundleDisplayName</key><string>Spyro</string>
+           	<key>CFBundlePackageType</key><string>APPL</string>
+           	<key>CFBundleShortVersionString</key><string>0.1.0</string>
+           	<key>CFBundleVersion</key><string>1</string>
+          diff --git a/CrashBandicoot.Native/control b/CrashBandicoot.Native/control
+          --- CrashBandicoot.Native/control
+          +++ CrashBandicoot.Native/control
+          @@ -1,8 +1,8 @@
+          -Package: com.example.crashbandicoot.armv7
+          -Name: Crash Bandicoot (armv7)
+          +Package: com.example.spyro.armv7
+          +Name: Spyro the Dragon (armv7)
+           Version: 0.1.0-1
+           Architecture: iphoneos-arm
+          -Description: Native armv7 static recompilation of Crash Bandicoot for iOS 7-9.3.5 (iPad mini 1). Requires your own disc image.
+          +Description: Native armv7 static recompilation of Spyro the Dragon for iOS 7-9.3.5. Requires your own disc image.
+           Maintainer: You
+           Author: RecompOne contributors
+           Section: Games
+          diff --git a/CrashBandicoot.Native/host/ios_host.m b/CrashBandicoot.Native/host/ios_host.m
+          --- CrashBandicoot.Native/host/ios_host.m
+          +++ CrashBandicoot.Native/host/ios_host.m
+          @@ -296,7 +296,7 @@
+               plat_log("[FATAL] %s", msg);
+               NSString *s = [NSString stringWithUTF8String:msg];
+               dispatch_async(dispatch_get_main_queue(), ^{
+          -        UIAlertView *a = [[UIAlertView alloc] initWithTitle:@"Crash Bandicoot" message:s delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil];
+          +        UIAlertView *a = [[UIAlertView alloc] initWithTitle:@"Spyro the Dragon" message:s delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil];
+                   [a show];
+               });
+               g_paused = 1;
+          @@ -345,7 +345,7 @@
+               NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
+               snprintf(g_docs, sizeof g_docs, "%s", docs.UTF8String);
+               snprintf(g_saves, sizeof g_saves, "%s/Saves", g_docs);
+          -    snprintf(g_logpath, sizeof g_logpath, "%s/crash.log", g_docs);
+          +    snprintf(g_logpath, sizeof g_logpath, "%s/spyro.log", g_docs);
+               mkdir(g_saves, 0755);
+           
+               self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+          @@ -360,7 +360,7 @@
+               if (!find_cue()) {
+                   UILabel *l = [[UILabel alloc] initWithFrame:self.window.bounds];
+                   l.numberOfLines = 0; l.textAlignment = NSTextAlignmentCenter; l.textColor = [UIColor whiteColor];
+          -        l.text = @"Put your Crash Bandicoot disc image (.cue + .bin)\ninto this app's Documents folder\n(iTunes File Sharing / Filza) and relaunch.";
+          +        l.text = @"Put your Spyro the Dragon disc image (.cue + .bin)\ninto this app's Documents folder\n(iTunes File Sharing / Filza) and relaunch.";
+                   [self.window.rootViewController.view addSubview:l];
+                   return YES;
+               }
+          @@ -378,7 +378,7 @@
+           
+           
+           /* Freeze watchdog: if the emulation thread stops presenting frames for >3 s
+          - * (and the app is not paused) write where the guest CPU is stuck to crash.log. */
+          + * (and the app is not paused) write where the guest CPU is stuck to spyro.log. */
+           static void *wd_thread(void *arg)
+           {
+               (void)arg;
+          diff --git a/CrashBandicoot.Native/src/dispatch.c b/CrashBandicoot.Native/src/dispatch.c
+          --- CrashBandicoot.Native/src/dispatch.c
+          +++ CrashBandicoot.Native/src/dispatch.c
+          @@ -134,16 +134,23 @@
+           
+           /* Geom stubs save real GP/SP on scratchpad and then reuse those regs as
+            * temps; heal them after every dispatcher call (see Dispatcher.cs). */
+          +#ifndef GAME_HEAL_GP
+          +#define GAME_HEAL_GP 0u   /* Crash: 0x800563FC. Spyro has no GTE jump-table stubs that clobber GP/SP. */
+          +#endif
+           static inline void heal_geom(CpuContext *c)
+           {
+          +#if GAME_HEAL_GP
+               if (__builtin_expect(c->GP == 0x00FFFFFFu || c->GP == 0x0000FFFFu, 0))
+          -        c->GP = 0x800563FCu;
+          +        c->GP = GAME_HEAL_GP;
+               uint32_t sp = c->SP;
+               bool temp = sp < 0x8000u || (sp >= 0x1F800000u && sp < 0x1F800400u) || sp == 0x02000000u || sp == 0xFFFFFFDFu;
+               if (__builtin_expect(temp, 0)) {
+                   uint32_t saved = RD32(0x1F800034u);
+                   if (saved >= 0x80000000u && saved < 0x80800000u) c->SP = saved;
+               }
+          +#else
+          +    (void)c;
+          +#endif
+           }
+           
+           void disp_call(CpuContext *c, uint32_t addr)
+          @@ -224,8 +231,17 @@
+           /* ------------------------------------------------------------------ */
+           /* LibEtc: VSync + vblank pump                                          */
+           /* ------------------------------------------------------------------ */
+          -#define VBLANK_COUNT_ADDR  0x800549F0u
+          -#define TICKS_ELAPSED_ADDR 0x80034520u
+          +/* Guest-side libetc vsync counter (psyq's VSync callback chain increments it itself when the
+          + * runtime delivers IRQ0, see irq_deliver). Spyro 1 NTSC-U (SCUS_942.28): D_800749E0.
+          + * GAME_TICKS_ELAPSED_ADDR: optional game-owned "ticks elapsed" word the HLE has to advance; 0 = none. */
+          +#ifndef GAME_VBLANK_COUNT_ADDR
+          +#define GAME_VBLANK_COUNT_ADDR  0x800749E0u
+          +#endif
+          +#ifndef GAME_TICKS_ELAPSED_ADDR
+          +#define GAME_TICKS_ELAPSED_ADDR 0u
+          +#endif
+          +#define VBLANK_COUNT_ADDR  GAME_VBLANK_COUNT_ADDR
+          +#define TICKS_ELAPSED_ADDR GAME_TICKS_ELAPSED_ADDR
+           #define TICKS_PER_VBLANK   17u
+           
+           static uint64_t g_last_vblank_ns;
+          @@ -234,10 +250,9 @@
+           static uint32_t tick_counters(void)
+           {
+               g_last_vblank_ns = plat_time_ns();
+          -    uint32_t count = RD32(VBLANK_COUNT_ADDR) + 1;
+          -    WR32(VBLANK_COUNT_ADDR, count);
+          -    WR32(TICKS_ELAPSED_ADDR, RD32(TICKS_ELAPSED_ADDR) + TICKS_PER_VBLANK);
+          -    return count;
+          +    /* The guest IRQ0 handler already advanced the vsync counter; only read it back. */
+          +    if (TICKS_ELAPSED_ADDR) WR32(TICKS_ELAPSED_ADDR, RD32(TICKS_ELAPSED_ADDR) + TICKS_PER_VBLANK);
+          +    return RD32(VBLANK_COUNT_ADDR);
+           }
+           
+           static bool cpu_looks_safe_for_irq(void)
+          @@ -263,22 +278,41 @@
+           {
+               (void)c;
+               g_catchup_guard++;
+          +    uint32_t before = RD32(VBLANK_COUNT_ADDR);
+               runtime_present_frame();
+          +    /* No guest IRQ0 handler installed yet (early boot): keep the counter moving so VSync cannot hang. */
+          +    if (RD32(VBLANK_COUNT_ADDR) == before) WR32(VBLANK_COUNT_ADDR, before + 1u);
+               uint32_t n = tick_counters();
+               g_catchup_guard--;
+               return n;
+           }
+           
+          +/* PsyQ VSync(mode), same contract as the original libetc (see Spyro's VSync @ 0x8005DBC4):
+          + *   mode < 0  : return the vsync counter
+          + *   mode == 1 : return hblanks since the previous VSync (no wait)
+          + *   mode == 0 : wait for the next vblank
+          + *   mode  > 1 : wait until (mode) vblanks passed since the previous VSync, then to the next edge */
+          +static uint32_t g_vs_last;
+          +
+           void LibEtc_VSync(CpuContext *c)
+           {
+          -    uint32_t target = c->A0;
+          +    int32_t mode = (int32_t)c->A0;
+               uint32_t count = RD32(VBLANK_COUNT_ADDR);
+          +    if (mode < 0) { c->V0 = count; return; }
+          +    if (mode == 1) { c->V0 = (uint32_t)((count - g_vs_last) & 0xFFFFu) * 263u; return; }
+               long spins = 0;
+               const long hard = 6000;
+          -    while (count < target) {
+          +    uint32_t target = mode > 1 ? g_vs_last - 1u + (uint32_t)mode : g_vs_last;
+          +    while ((int32_t)(count - target) < 0) {
+                   count = libetc_advance_vblank(c);
+                   if (++spins >= hard) { LOG("[VSYNC] aborting wait, target=%u count=%u", target, count); break; }
+               }
+          +    uint32_t edge = count + 1u;
+          +    while ((int32_t)(count - edge) < 0) {
+          +        count = libetc_advance_vblank(c);
+          +        if (++spins >= hard) { LOG("[VSYNC] aborting edge wait, count=%u", count); break; }
+          +    }
+          +    g_vs_last = count;
+               c->V0 = 0;
+           }
+           
+          diff --git a/CrashBandicoot.Native/src/libsdk.c b/CrashBandicoot.Native/src/libsdk.c
+          --- CrashBandicoot.Native/src/libsdk.c
+          +++ CrashBandicoot.Native/src/libsdk.c
+          @@ -481,6 +481,11 @@
+           static uint32_t g_pbuf1, g_pbuf2;
+           static int g_small_motor = 0, g_large_motor = 1;
+           
+          +/* Old libapi pad API used by Spyro 1: InitPAD(buf1,len1,buf2,len2) / StartPAD / StopPAD.
+          + * Same 34-byte buffer layout as libpad, refreshed every vblank by libpad_refresh(). */
+          +void LibPad_InitPAD(CpuContext *c) { g_pbuf1 = c->A0; g_pbuf2 = c->A2; c->V0 = 1; }
+          +void LibPad_StartPAD(CpuContext *c) { libpad_refresh(); c->V0 = 1; }
+          +void LibPad_StopPAD(CpuContext *c) { c->V0 = 0; }
+           void LibPad_PadInitDirect(CpuContext *c) { g_pbuf1 = c->A0; g_pbuf2 = c->A1; c->V0 = 0; }
+           void LibPad_PadStartCom(CpuContext *c) { libpad_refresh(); c->V0 = 0; }
+           void LibPad_PadStopCom(CpuContext *c) { c->V0 = 0; }
+          diff --git a/CrashBandicoot.Native/src/mem.c b/CrashBandicoot.Native/src/mem.c
+          --- CrashBandicoot.Native/src/mem.c
+          +++ CrashBandicoot.Native/src/mem.c
+          @@ -6,10 +6,12 @@
+           uint32_t g_ovl_pending_lo, g_ovl_pending_hi;
+           CpuContext g_cpu;
+           
+          -/* Crash SCUS-94900 .sbss global pointer. Geom jump-table stubs temporarily
+          +/* Crash SCUS-94900 .sbss global pointer (unused for Spyro). Geom jump-table stubs temporarily
+            * load $gp with AND masks; if a stub is left half-executed a later
+            * gp-relative access lands on 0x01000003. PSMemory heals that case. */
+          -#define CRASH_GP 0x800563FCu
+          +#ifndef GAME_HEAL_GP
+          +#define GAME_HEAL_GP 0u /* 0 = disabled (Spyro). Crash builds pass -DGAME_HEAL_GP=0x800563FCu */
+          +#endif
+           
+           bool mem_init(void)
+           {
+          @@ -48,13 +50,13 @@
+               if (phys >= PS_SCRATCH_BASE && phys < PS_SCRATCH_BASE + PS_SCRATCH_SIZE) return g_scratch + (phys - PS_SCRATCH_BASE);
+               if (phys >= PS_HW_BASE && phys < PS_HW_BASE + PS_HW_SIZE) return g_hwregs + (phys - PS_HW_BASE);
+               if (phys >= PS_BIOS_BASE && phys < PS_BIOS_BASE + PS_BIOS_SIZE) return g_bios + (phys - PS_BIOS_BASE);
+          -    if (allow_heal) {
+          +    if (allow_heal && GAME_HEAL_GP) {
+                   CpuContext *c = &g_cpu;
+                   if (c->GP == 0x00FFFFFFu || c->GP == 0x0000FFFFu) {
+                       int32_t delta = (int32_t)(addr - c->GP);
+                       if (delta >= -0x8000 && delta < 0x8000) {
+          -                c->GP = CRASH_GP;
+          -                return map(CRASH_GP + (uint32_t)delta, size, false);
+          +                c->GP = GAME_HEAL_GP;
+          +                return map(GAME_HEAL_GP + (uint32_t)delta, size, false);
+                       }
+                   }
+               }
+          diff --git a/CrashBandicoot.Native/src/psx.h b/CrashBandicoot.Native/src/psx.h
+          --- CrashBandicoot.Native/src/psx.h
+          +++ CrashBandicoot.Native/src/psx.h
+          @@ -289,6 +289,7 @@
+           DECL(LibCdStream_StSetRing); DECL(LibCdStream_StClearRing); DECL(LibCdStream_StUnSetRing);
+           DECL(LibCdStream_StSetStream); DECL(LibCdStream_StSetMask); DECL(LibCdStream_StGetNext);
+           DECL(LibCdStream_StFreeRing); DECL(LibCdStream_StGetBackloc);
+          +DECL(LibPad_InitPAD); DECL(LibPad_StartPAD); DECL(LibPad_StopPAD);
+           DECL(LibPad_PadInitDirect); DECL(LibPad_PadStartCom); DECL(LibPad_PadStopCom);
+           DECL(LibPad_PadEnableCom); DECL(LibPad_PadChkVsync); DECL(LibPad_PadChkMtap);
+           DECL(LibPad_PadGetState); DECL(LibPad_PadInfoMode); DECL(LibPad_PadInfoAct);
+          diff --git a/RecompOne.Recompiler/CodeGen/OverlayWriter.cs b/RecompOne.Recompiler/CodeGen/OverlayWriter.cs
+          --- RecompOne.Recompiler/CodeGen/OverlayWriter.cs
+          +++ RecompOne.Recompiler/CodeGen/OverlayWriter.cs
+          @@ -381,8 +381,12 @@
+                               return (null, -1);
+                           }
+                           int absLba = lba + (cfg.Offset + cfg.Skip) / 2048;
+          -                byte[] full = fs.ReadFile(cfg.File);
+                           int start = cfg.Offset + cfg.Skip;
+          +                // Sector-aligned slice of a big container (Spyro's 110 MB WAD.WAD): read only what is needed
+          +                // instead of re-reading the whole file once per overlay.
+          +                if (cfg.Size is int want && start % 2048 == 0)
+          +                    return (Decrypt(fs.ReadSectors(absLba, want), cfg.Decrypt), absLba);
+          +                byte[] full = fs.ReadFile(cfg.File);
+                           int length = cfg.Size ?? (full.Length - start);
+                           return (Decrypt(full.AsSpan(start, length).ToArray(), cfg.Decrypt), absLba);
+                       }
+          diff --git a/RecompOne.Recompiler/CodeGen/SdkPatches.cs b/RecompOne.Recompiler/CodeGen/SdkPatches.cs
+          --- RecompOne.Recompiler/CodeGen/SdkPatches.cs
+          +++ RecompOne.Recompiler/CodeGen/SdkPatches.cs
+          @@ -34,6 +34,7 @@
+                       "PadChkVsync", "PadChkMtap", "PadGetState", "PadInfoMode",
+                       "PadInfoAct", "PadInfoComb", "PadSetMainMode", "PadSetActAlign",
+                       "PadSetAct",
+          +            "InitPAD", "StartPAD", "StopPAD", // Spyro 1 (old libapi pad API)
+                   }),
+           
+               };
+          diff --git a/RecompOne.Runtime/sdk/LibPad.cs b/RecompOne.Runtime/sdk/LibPad.cs
+          --- RecompOne.Runtime/sdk/LibPad.cs
+          +++ RecompOne.Runtime/sdk/LibPad.cs
+          @@ -26,6 +26,11 @@
+               }
+           
+               public static void PadStartCom(CpuContext c, IMemory m) { Refresh(m); c.V0 = 0; }
+          +
+          +    // Old libapi pad API (Spyro 1): InitPAD(buf1,len1,buf2,len2) / StartPAD / StopPAD.
+          +    public static void InitPAD(CpuContext c, IMemory m) { _buf1 = c.A0; _buf2 = c.A2; c.V0 = 1; }
+          +    public static void StartPAD(CpuContext c, IMemory m) { Refresh(m); c.V0 = 1; }
+          +    public static void StopPAD(CpuContext c, IMemory m) { c.V0 = 0; }
+               public static void PadStopCom(CpuContext c, IMemory m) { c.V0 = 0; }
+               public static void PadEnableCom(CpuContext c, IMemory m) { c.V0 = 0; }
+           
+          diff --git a/CrashBandicoot.Launcher/Recomp/DiscValidator.cs b/CrashBandicoot.Launcher/Recomp/DiscValidator.cs
+          --- CrashBandicoot.Launcher/Recomp/DiscValidator.cs
+          +++ CrashBandicoot.Launcher/Recomp/DiscValidator.cs
+          @@ -18,8 +18,8 @@
+           
+           public static class DiscValidator
+           {
+          -    public const string ExpectedGameId = "SCUS-94900";
+          -    public const string ExpectedBoot = "SCUS_949.00";
+          +    public const string ExpectedGameId = "SCUS-94228";
+          +    public const string ExpectedBoot = "SCUS_942.28";
+           
+               /// <summary>Reject tiny fakes; a real Crash NTSC-U MODE2 dump is hundreds of MB.</summary>
+               const long MinBinBytes = 80L * 1024 * 1024;
+          @@ -44,7 +44,7 @@
+                       return Fail(cuePath, null, "cue",
+                           "Disc file not found",
+                           "The selected .cue path does not exist on disk.",
+          -                "Use Select disc and pick your Crash Bandicoot .cue again.");
+          +                "Use Select disc and pick your Spyro the Dragon .cue again.");
+                   }
+           
+                   if (!cuePath.EndsWith(".cue", StringComparison.OrdinalIgnoreCase))
+          @@ -123,20 +123,20 @@
+                       }
+           
+                       if (!cnf.Contains(ExpectedBoot, StringComparison.OrdinalIgnoreCase) &&
+          -                !cnf.Contains("SCUS_949", StringComparison.OrdinalIgnoreCase))
+          +                !cnf.Contains("SCUS_942", StringComparison.OrdinalIgnoreCase))
+                       {
+                           return Fail(cuePath, binPath, "game",
+                               "Wrong game / region",
+          -                    $"This dump is not Crash Bandicoot NTSC-U ({ExpectedGameId}). BOOT must be {ExpectedBoot}.",
+          -                    "Use an NTSC-U Crash Bandicoot dump (SCUS-94900). Other regions or games will not work.");
+          +                    $"This dump is not Spyro the Dragon NTSC-U ({ExpectedGameId}). BOOT must be {ExpectedBoot}.",
+          +                    "Use an NTSC-U Spyro the Dragon dump (SCUS-94228). Other regions or games will not work.");
+                       }
+           
+                       if (!fs.Locate(ExpectedBoot, out _, out var bootSize) &&
+          -                !fs.Locate("SCUS_949.00", out _, out bootSize))
+          +                !fs.Locate("SCUS_942.28", out _, out bootSize))
+                       {
+                           return Fail(cuePath, binPath, "bin",
+                               "Boot file missing on disc",
+          -                    $"The image claims Crash, but {ExpectedBoot} was not found in the filesystem.",
+          +                    $"The image claims Spyro, but {ExpectedBoot} was not found in the filesystem.",
+                               "The .bin may be corrupt or incomplete. Re-dump the disc.");
+                       }
+           
+          @@ -147,7 +147,7 @@
+                       }
+                       catch
+                       {
+          -                var alt = fs.FindFile(ExpectedBoot) ?? fs.FindFile("SCUS_949.00");
+          +                var alt = fs.FindFile(ExpectedBoot) ?? fs.FindFile("SCUS_942.28");
+                           if (alt == null)
+                           {
+                               return Fail(cuePath, binPath, "bin",
+          @@ -180,9 +180,9 @@
+                   var fingerprint = FingerprintDisc(cuePath, binPath, contentKey);
+                   return new DiscValidation(
+                       true, cuePath, binPath, fingerprint,
+          -            "Disc OK — Crash Bandicoot (SCUS-94900).",
+          +            "Disc OK — Spyro the Dragon (SCUS-94228).",
+                       "Disc ready",
+          -            "Valid Crash Bandicoot NTSC-U dump.",
+          +            "Valid Spyro the Dragon NTSC-U dump.",
+                       "You can press Start Game.",
+                       "pair");
+               }
+          @@ -197,7 +197,7 @@
+                       return Fail(cuePath, v.BinPath, "pair",
+                           "Disc changed",
+                           "The dump on disk no longer matches the prepared game.",
+          -                "Select your Crash Bandicoot .cue again (with the matching .bin in the same folder).");
+          +                "Select your Spyro the Dragon .cue again (with the matching .bin in the same folder).");
+                   }
+           
+                   return v;
+          @@ -275,7 +275,7 @@
+                               return (false, null, Fail(cuePath, null, "cue",
+                                   ".cue does not point to a disc image",
+                                   $"The cue references \"{name}\", which is not a .bin/.img image.",
+          -                        "The .cue must contain a line like: FILE \"Crash Bandicoot.bin\" BINARY"));
+          +                        "The .cue must contain a line like: FILE \"Spyro the Dragon.bin\" BINARY"));
+                           }
+           
+                           binPath = Path.GetFullPath(Path.Combine(dir, name));
+          @@ -338,7 +338,7 @@
+                       return (false, null, Fail(cuePath, null, "cue",
+                           "Empty or fake .cue",
+                           "This file has no FILE \"….bin\" BINARY line — it is not a real cue sheet.",
+          -                "Select the real Crash Bandicoot .cue from your dump folder (not an empty renamed .txt)."));
+          +                "Select the real Spyro the Dragon .cue from your dump folder (not an empty renamed .txt)."));
+                   }
+           
+                   if (!sawDataTrack)
+          diff --git a/CrashBandicoot.Launcher/Recomp/RecompRunner.cs b/CrashBandicoot.Launcher/Recomp/RecompRunner.cs
+          --- CrashBandicoot.Launcher/Recomp/RecompRunner.cs
+          +++ CrashBandicoot.Launcher/Recomp/RecompRunner.cs
+          @@ -51,7 +51,10 @@
+                   config.Game.Output = Path.GetFullPath(outDir);
+           
+                   string? Resolve(string? p) =>
+          -            p == null ? null : Path.IsPathRooted(p) ? Path.GetFullPath(p) : Path.GetFullPath(Path.Combine(outDir, p));
+          +            p == null ? null : Path.IsPathRooted(p) ? Path.GetFullPath(p)
+          +                : File.Exists(Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configTemplatePath))!, p)))
+          +                    ? Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configTemplatePath))!, p))
+          +                    : Path.GetFullPath(Path.Combine(outDir, p));
+           
+                   config.Elf = Resolve(config.Elf);
+                   config.Map = Resolve(config.Map);
+          @@ -71,10 +74,14 @@
+                   using var fs = CueFs.Open(resolvedCue);
+                   OverlayWriter.Write(config, fs, resolvedOut);
+           
+          -        progress?.Report("Applying Crash compatibility post-pass…");
+          -        var mainCs = Path.Combine(resolvedOut, "main.cs");
+          -        var patch = postPassPatchPath ?? FindPatchPath();
+          -        PostPassApplier.Apply(mainCs, patch);
+          +        // The post-pass is a set of hand fixes for Crash SCUS-94900 only; every other title skips it.
+          +        if (config.Game.Id == "SCUS-94900")
+          +        {
+          +            progress?.Report("Applying Crash compatibility post-pass…");
+          +            var mainCs = Path.Combine(resolvedOut, "main.cs");
+          +            var patch = postPassPatchPath ?? FindPatchPath();
+          +            PostPassApplier.Apply(mainCs, patch);
+          +        }
+           
+                   progress?.Report("Recompilation finished.");
+               }
+          PATCH_EOF
+          patch -p0 --no-backup-if-mismatch -f < "$RUNNER_TEMP/spyro.patch"
+          cat > "$RUNNER_TEMP/launch.py" <<'PNG_EOF'
+          import zlib,struct
+          def png(w,h,p):
+              raw=b''.join(b'\x00'+b'\x00\x00\x00'*w for _ in range(h))
+              def ch(t,d): c=struct.pack('>I',len(d))+t+d; return c+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
+              open(p,'wb').write(b'\x89PNG\r\n\x1a\n'+ch(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))+ch(b'IDAT',zlib.compress(raw))+ch(b'IEND',b''))
+          png(1024,768,'CrashBandicoot.Native/Resources/LaunchImage.png'); png(2048,1536,'CrashBandicoot.Native/Resources/LaunchImage@2x.png')
+          PNG_EOF
+          python3 "$RUNNER_TEMP/launch.py"
+
+      - name: Recompile (PS-EXE + WAD overlays -> C# -> C)
+        run: |
+          set -euo pipefail
+          rm -rf build/recompiled_cs CrashBandicoot.Native/gen
+          mkdir -p build/recompiled_cs CrashBandicoot.Native/gen
+          dotnet run --project tools/CrashBandicoot.PreRecompiler -c Release -- \
+            CrashBandicoot.Launcher/Recomp/Spyro.json "$RUNNER_TEMP/disc/game.cue" build/recompiled_cs 2>&1 | tee build-recomp.log
+          python3 CrashBandicoot.Native/tools/cs2c.py build/recompiled_cs CrashBandicoot.Native/gen --split 150 2>&1 | tee -a build-recomp.log
+          ls CrashBandicoot.Native/gen | wc -l
+
+      - name: Runtime smoke test (patched runtime, x86_64)
+        working-directory: CrashBandicoot.Native
+        run: |
+          gcc -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-misleading-indentation \
+              -Wno-format-truncation -Wno-tautological-compare -DPSX_ALLOW_SOFT_GPU -Isrc -Itests \
+              -o /tmp/smoke src/*.c tests/host_stub.c tests/test_main.c -lpthread
+          /tmp/smoke
+
+      - name: Host compile check of generated C (gcc, syntax only)
+        working-directory: CrashBandicoot.Native
+        run: |
+          for f in gen/*.c; do gcc -std=gnu11 -fsyntax-only -Isrc -Igen -Wno-unused-label "$f" || exit 1; done
+
+      - name: Install Theos + iOS toolchain
+        env:
+          THEOS: ${{ github.workspace }}/theos
+        run: |
+          set -euo pipefail
+          git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/toolchain/linux/iphone"
+          curl -fsSL "https://github.com/L1ghtmann/llvm-project/releases/download/main-update_3-eabca92/iOSToolchain-x86_64.tar.xz" -o /tmp/ios-toolchain.tar.xz
+          tar -xf /tmp/ios-toolchain.tar.xz -C "$THEOS/toolchain"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+
+      - name: Install iPhoneOS 9.3 SDK
+        env:
+          THEOS: ${{ github.workspace }}/theos
+        run: |
+          set -euo pipefail
+          mkdir -p "$THEOS/sdks"
+          curl -fsSL -o /tmp/iphoneos9.3.sdk.tbz2 "https://raw.githubusercontent.com/Sn0wCooder/theos-sdks/master/iPhoneOS9.3.sdk.tbz2"
+          tar -xjf /tmp/iphoneos9.3.sdk.tbz2 -C "$THEOS/sdks"
+          SDK="$THEOS/sdks/iPhoneOS9.3.sdk"
+          for fw in "$SDK"/System/Library/Frameworks/*.framework; do
+            if [ -f "$fw/module.map" ]; then mkdir -p "$fw/Modules"; mv "$fw/module.map" "$fw/Modules/module.modulemap"; fi
+          done
+          find "$SDK/usr/include" -name module.map | while read -r m; do mv "$m" "$(dirname "$m")/module.modulemap"; done
+
+      - name: Build .deb / .app with Theos
+        working-directory: CrashBandicoot.Native
+        env:
+          THEOS: ${{ github.workspace }}/theos
+          FINALPACKAGE: "1"
+        run: |
+          set -euo pipefail
+          make -f Makefile clean
+          make -f Makefile package FINALPACKAGE=1 V=1 2>&1 | tee ../build-theos.log
+          ls -la packages
+
+      - name: Verify Mach-O
+        working-directory: CrashBandicoot.Native
+        run: |
+          BIN="$(find .theos -type f -name SpyroARMv7 | head -n1)"
+          file "$BIN" || true
+          TOOLBIN="$THEOS/toolchain/linux/iphone/bin"
+          OTOOL="$(ls "$TOOLBIN"/*otool* 2>/dev/null | head -n1)"
+          [ -n "$OTOOL" ] && "$OTOOL" -hv -l "$BIN" | grep -E "cputype|ARM|LC_VERSION_MIN|version" | head -10 || true
+          # The iOS binary must contain the GLES2 backend and must not be a software-render build.
+          strings "$BIN" | grep -q "GLES2 renderer ready" || { echo "::error::GLES2 renderer is not in the binary"; exit 1; }
+          strings "$BIN" | grep -q "GPU_BACKEND=GLES2" || { echo "::error::GPU backend tag missing"; exit 1; }
+
+      - name: Pack .ipa
+        working-directory: CrashBandicoot.Native
+        run: |
+          set -euo pipefail
+          APP="$(find .theos -type d -name SpyroARMv7.app | head -n1)"
+          [ -n "$APP" ] || { echo "::error::SpyroARMv7.app not found in .theos"; exit 1; }
+          rm -rf ipa && mkdir -p ipa/Payload packages
+          cp -a "$APP" ipa/Payload/
+          (cd ipa && zip -rq "../packages/Spyro-armv7-$(git rev-parse --short HEAD).ipa" Payload)
+          ls -la packages
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Spyro-armv7-iOS9
+          path: |
+            CrashBandicoot.Native/packages/*.ipa
+            CrashBandicoot.Native/packages/*.deb
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs-armv7
+          path: |
+            build-recomp.log
+            build-theos.log
+          if-no-files-found: ignore
