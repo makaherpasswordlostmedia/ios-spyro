@@ -27,16 +27,6 @@ on:
         required: false
         default: ""
         type: string
-      base_repo:
-        description: "Crash 32bit base repo (owner/name) that has CrashBandicoot.Native + RecompOne.*. Empty = repo variable BASE_REPO"
-        required: false
-        default: ""
-        type: string
-      base_ref:
-        description: "Branch/tag of the base repo. Empty = default branch"
-        required: false
-        default: ""
-        type: string
 
 permissions:
   contents: read
@@ -52,23 +42,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      # The patch below edits CrashBandicoot.Native / RecompOne.* / CrashBandicoot.Launcher,
-      # which do NOT exist in this (ios-spyro) repo. Check out the base repo that has them.
-      - name: Check out base repo (Crash 32bit)
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.base_repo || vars.BASE_REPO }}
-          ref: ${{ inputs.base_ref || '' }}
-          token: ${{ secrets.BASE_REPO_TOKEN || github.token }}
-
-      - name: Sanity check base repo layout
-        run: |
-          set -euo pipefail
-          for p in CrashBandicoot.Native/Makefile CrashBandicoot.Native/src/dispatch.c \
-                   RecompOne.Recompiler/CodeGen/OverlayWriter.cs CrashBandicoot.Launcher/Recomp/RecompRunner.cs \
-                   tools/CrashBandicoot.PreRecompiler; do
-            [ -e "$p" ] || { echo "::error::Base repo is missing $p - wrong base_repo/BASE_REPO?"; ls; exit 1; }
-          done
+      - uses: actions/checkout@v4
 
       - name: Install host tools
         run: |
@@ -102,6 +76,13 @@ jobs:
       - name: Spyro port (data from open-spyro + source patch, all inline)
         run: |
           set -euo pipefail
+          # Repo layout tolerance: sources may sit in a subfolder, and the dir may already be called Spyro.Native
+          # (repo from the Spyro zip, already patched) or CrashBandicoot.Native (plain Crash repo, needs the patch).
+          R="$(dirname "$(find . -maxdepth 3 -type d -name RecompOne.Recompiler -not -path './.git/*' | head -1)")"
+          echo "source root: $R"; ls "$R" || true
+          if [ "$R" != "." ]; then shopt -s dotglob; mv "$R"/* . ; shopt -u dotglob; fi
+          if [ -d Spyro.Native ] && [ ! -d CrashBandicoot.Native ]; then mv Spyro.Native CrashBandicoot.Native; fi
+          [ -d CrashBandicoot.Native ] || { echo "::error::no CrashBandicoot.Native / Spyro.Native in repo"; ls -la; exit 1; }
           git clone --depth 1 https://github.com/SomeoneIsWorking/open-spyro.git open-spyro
           cat > "$RUNNER_TEMP/gen_config.py" <<'GEN_EOF'
           import json,re,os
@@ -610,7 +591,11 @@ jobs:
                    progress?.Report("Recompilation finished.");
                }
           PATCH_EOF
-          patch -p0 --no-backup-if-mismatch -f < "$RUNNER_TEMP/spyro.patch"
+          if grep -q SpyroARMv7 CrashBandicoot.Native/Makefile; then
+            echo "repo is already Spyro-patched, skipping patch"
+          else
+            patch -p0 --no-backup-if-mismatch < "$RUNNER_TEMP/spyro.patch"
+          fi
           cat > "$RUNNER_TEMP/launch.py" <<'PNG_EOF'
           import zlib,struct
           def png(w,h,p):
